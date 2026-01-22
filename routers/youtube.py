@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import re
 import subprocess
+import unicodedata
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import httpx
 import yt_dlp
@@ -12,6 +14,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 router = APIRouter()
+
+# --- CONFIG ---
+HTTP_TIMEOUT = httpx.Timeout(connect=20.0, read=7200.0, write=7200.0, pool=20.0)
+CHUNK_SIZE = 1024 * 64
 
 YDL_OPTS: Dict[str, Any] = {
     "quiet": True,
@@ -25,14 +31,28 @@ YDL_OPTS: Dict[str, Any] = {
     ),
 }
 
-HTTP_TIMEOUT = httpx.Timeout(connect=20.0, read=120.0, write=120.0, pool=20.0)
-CHUNK_SIZE = 1024 * 256
-
+# --- HELPERS ---
 
 def sanitize_filename(name: str) -> str:
-    safe = re.sub(r"[^\w\-.]+", "_", name, flags=re.UNICODE).strip("_")
-    safe = safe[:120] or "youtube_video"
-    return safe.strip("._")
+    """
+    Forces the filename to be standard English (ASCII) characters only.
+    This fixes the 'latin-1' crash completely.
+    """
+    if not name:
+        return "youtube_video"
+
+    # 1. Turn "Björk" into "Bjork", and "你好" into "" (empty)
+    # This strips all accents and non-latin characters
+    try:
+        name = unicodedata.normalize('NFKD', name).encode('ascii', 'ignore').decode('ascii')
+    except Exception:
+        return "youtube_video"
+    
+    # 2. Remove anything that isn't a-z, 0-9, dash, or underscore
+    safe = re.sub(r"[^\w\-.]+", "_", name).strip("_")
+    
+    # 3. If the result is empty (e.g. the title was fully Bengali), return a default
+    return safe[:100] or "youtube_video"
 
 
 def ffmpeg_installed() -> bool:
@@ -68,14 +88,9 @@ def is_downloadable(f: Dict[str, Any]) -> bool:
 def clean_format(f: Dict[str, Any]) -> Dict[str, Any]:
     v = has_video(f)
     a = has_audio(f)
-
     height = f.get("height") or 0
     width = f.get("width") or 0
     fps = f.get("fps") or 0
-
-    tbr = f.get("tbr") or 0
-    vbr = f.get("vbr") or 0
-    abr = f.get("abr") or 0
     filesize = f.get("filesize") or f.get("filesize_approx") or 0
 
     if v:
@@ -101,16 +116,10 @@ def clean_format(f: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "id": str(f.get("format_id")),
         "ext": (f.get("ext") or "").lower(),
-        "container": f.get("container") or "",
-        "protocol": f.get("protocol") or "",
-        "note": f.get("format_note") or "",
         "quality": quality,
         "width": width,
         "height": height,
         "fps": fps,
-        "tbr": tbr,
-        "vbr": vbr,
-        "abr": abr,
         "filesize": filesize,
         "hasVideo": v,
         "hasAudio": a,
@@ -122,12 +131,9 @@ def clean_format(f: Dict[str, Any]) -> Dict[str, Any]:
 def sort_formats(cleaned: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     def bucket(x: Dict[str, Any]) -> int:
         st = x.get("streamType")
-        if st == "progressive":
-            return 0
-        if st == "video_only":
-            return 1
-        if st == "audio_only":
-            return 2
+        if st == "progressive": return 0
+        if st == "video_only": return 1
+        if st == "audio_only": return 2
         return 3
 
     return sorted(
@@ -136,66 +142,32 @@ def sort_formats(cleaned: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             bucket(x),
             -(x.get("height") or 0),
             -(x.get("fps") or 0),
-            -(x.get("tbr") or 0),
             -(x.get("filesize") or 0),
         ),
     )
 
 
 def pick_best_progressive(cleaned_sorted: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    prog = [
-        x
-        for x in cleaned_sorted
-        if x["streamType"] == "progressive" and x["hasVideo"] and x["hasAudio"]
-    ]
-    if not prog:
-        return None
-    return sorted(
-        prog,
-        key=lambda x: (-(x.get("height") or 0), -(x.get("tbr") or 0), -(x.get("filesize") or 0)),
-    )[0]
+    prog = [x for x in cleaned_sorted if x["streamType"] == "progressive" and x["hasVideo"] and x["hasAudio"]]
+    if not prog: return None
+    return sorted(prog, key=lambda x: (-(x.get("height") or 0), -(x.get("filesize") or 0)))[0]
 
 
 def pick_best_video_mp4(raw_formats: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     vids = [
-        f
-        for f in raw_formats
-        if is_downloadable(f)
-        and has_video(f)
-        and not has_audio(f)
-        and (f.get("ext") or "").lower() == "mp4"
+        f for f in raw_formats
+        if is_downloadable(f) and has_video(f) and not has_audio(f) and (f.get("ext") or "").lower() == "mp4"
     ]
-    if not vids:
-        return None
-    return sorted(
-        vids,
-        key=lambda f: (
-            -(f.get("height") or 0),
-            -(f.get("fps") or 0),
-            -(f.get("tbr") or 0),
-            -((f.get("filesize") or f.get("filesize_approx") or 0)),
-        ),
-    )[0]
+    if not vids: return None
+    return sorted(vids, key=lambda f: (-(f.get("height") or 0), -(f.get("filesize") or f.get("filesize_approx") or 0)))[0]
 
 
 def pick_best_audio_m4a(raw_formats: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     auds = [
-        f
-        for f in raw_formats
-        if is_downloadable(f)
-        and (not has_video(f))
-        and has_audio(f)
-        and (f.get("ext") or "").lower() in ("m4a", "mp4")
+        f for f in raw_formats
+        if is_downloadable(f) and not has_video(f) and has_audio(f) and (f.get("ext") or "").lower() in ("m4a", "mp4")
     ]
-    if not auds:
-        auds = [
-            f
-            for f in raw_formats
-            if is_downloadable(f) and (not has_video(f)) and has_audio(f)
-        ]
-        if not auds:
-            return None
-
+    if not auds: return None
     return sorted(auds, key=lambda f: (-(f.get("abr") or 0), -(f.get("tbr") or 0)))[0]
 
 
@@ -216,27 +188,24 @@ async def proxy_stream(download_url: str, request: Request):
 
 
 async def ffmpeg_mux_to_mp4(video_url: str, audio_url: str):
+    headers = "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    
     cmd = [
         "ffmpeg",
-        "-loglevel",
-        "error",
-        "-i",
-        video_url,
-        "-i",
-        audio_url,
-        "-c",
-        "copy",
-        "-f",
-        "mp4",
-        "-movflags",
-        "frag_keyframe+empty_moov+faststart",
+        "-y",
+        "-loglevel", "error",
+        "-headers", headers, "-i", video_url,
+        "-headers", headers, "-i", audio_url,
+        "-c", "copy",
+        "-f", "mp4",
+        "-movflags", "frag_keyframe+empty_moov", 
         "pipe:1",
     ]
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=None
     )
 
     if proc.stdout is None:
@@ -248,19 +217,26 @@ async def ffmpeg_mux_to_mp4(video_url: str, audio_url: str):
             if not chunk:
                 break
             yield chunk
+    except Exception:
+        proc.kill()
+        raise
     finally:
         if proc.returncode is None:
-            proc.kill()
-        if proc.stderr:
-            _ = await proc.stderr.read()
+            try:
+                proc.terminate()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
 
+
+# --- ROUTES ---
 
 @router.get("/analyze")
 async def analyze(url: str = Query(...)):
     try:
         metadata = await run_in_threadpool(get_yt_metadata_sync, url)
         raw_formats = metadata.get("formats", []) or []
-
+        
         cleaned = [clean_format(f) for f in raw_formats if is_downloadable(f)]
         cleaned_sorted = sort_formats(cleaned)
 
@@ -273,9 +249,7 @@ async def analyze(url: str = Query(...)):
         return {
             "title": metadata.get("title"),
             "thumbnail": metadata.get("thumbnail"),
-            "duration": metadata.get("duration_string") or metadata.get("duration"),
-            "uploader": metadata.get("uploader"),
-            "views": metadata.get("view_count"),
+            "duration": metadata.get("duration_string"),
             "maxResolution": f"{max_height}p" if max_height else None,
             "recommended": {
                 "bestProgressive": best_prog,
@@ -287,7 +261,6 @@ async def analyze(url: str = Query(...)):
             },
             "formats": cleaned_sorted,
         }
-
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": True, "message": str(e)})
 
@@ -305,40 +278,44 @@ async def download(
         raw_formats = metadata.get("formats", []) or []
 
         target = find_raw_format(raw_formats, formatId)
-        if not target or not target.get("url"):
+        if not target:
             raise HTTPException(status_code=404, detail="Format not found")
 
-        filename = f"{sanitize_filename(title)}.mp4"
+        # --- FIX: Sanitize Filename ---
+        # 1. Clean the filename to be purely ASCII (No Bengali, No Emojis)
+        safe_name = sanitize_filename(title)
+        filename = f"{safe_name}.mp4"
+        
+        # 2. Encode it for the header (standard requirement)
+        encoded_filename = quote(filename)
+        
+        # 3. Use the safe header string
+        content_disposition = f"attachment; filename*=utf-8''{encoded_filename}"
 
         if has_video(target) and has_audio(target):
             return StreamingResponse(
                 proxy_stream(target["url"], request),
                 media_type="video/mp4",
-                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                headers={"Content-Disposition": content_disposition},
             )
 
         if has_video(target) and not has_audio(target):
             if not ffmpeg_installed():
-                raise HTTPException(status_code=500, detail="ffmpeg is required")
+                raise HTTPException(status_code=500, detail="ffmpeg not installed")
 
-            audio = find_raw_format(raw_formats, audioFormatId) if audioFormatId else None
+            audio = find_raw_format(raw_formats, audioFormatId) if audioFormatId else pick_best_audio_m4a(raw_formats)
             if not audio:
-                audio = pick_best_audio_m4a(raw_formats)
-
-            if not audio or not audio.get("url") or not has_audio(audio) or has_video(audio):
                 raise HTTPException(status_code=422, detail="Audio stream not found")
 
             stream = ffmpeg_mux_to_mp4(target["url"], audio["url"])
             return StreamingResponse(
                 stream,
                 media_type="video/mp4",
-                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                headers={"Content-Disposition": content_disposition},
             )
 
         raise HTTPException(status_code=422, detail="Unsupported format")
 
-    except HTTPException:
-        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
+        print(f"Download Error: {e}")
+        raise HTTPException(status_code=500, detail="Download failed due to server error.")
