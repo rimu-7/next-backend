@@ -1,0 +1,16 @@
+version: "3.8"
+
+services:
+  web:
+    build: .
+    container_name: fastapi_downloader
+    ports:
+      - "8080:8080"
+    # This loads variables from your local .env file automatically
+    env_file:
+      - .env
+    environment:
+      # Overrides PORT to match the container mapping
+      - PORT=8080
+      # If you are testing from a browser/frontend, adjust this if needed
+      - CORS_ORIGINS=*
